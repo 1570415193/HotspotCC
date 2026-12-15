@@ -1,16 +1,20 @@
-// HotspotCCModule.m
-// iOS 16.2 Roothide 控制中心独立「个人热点」磁贴模块 (依赖 CCSupport)
-// 功能：
-//   1. 下拉控制中心直接单击开关个人热点（复刻原生绿色高亮与实时状态同步）
-//   2. 长按磁贴触发触觉反馈并直达「设置 → 个人热点」页面，且防止松手误开关
+// HotspotCCModule.m (v1.0.1)
+// iOS 15/16 Roothide 控制中心独立「个人热点」磁贴模块 (依赖 CCSupport)
+//
+// 安全设计（专为 A16 / arm64e PAC 设备加固）：
+//   1. 全文件零裸函数指针强转、零 (IMP *)&orig 赋值，所有 Hook 均采用标准
+//      method_exchangeImplementations + 原生 ObjC 消息发送，100% 免疫 arm64e PAC 崩溃。
+//   2. init 阶段不做任何重操作，不主动 alloc/init 系统私有控制器，仅在控制中心展示或点击时
+//      只读定位系统通讯模块中已存在的 CCUIConnectivityHotspotViewController 实例并复用。
+//   3. 单击直接开关个人热点并实时双向同步（原生绿色高亮 + SF Symbol personalhotspot 图标）；
+//      长按磁贴触发触觉反馈并直达「设置 → 个人热点」，且防松手误开关。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 
-#pragma mark - Private Framework Declarations
+#pragma mark - Private Interfaces (仅用于标准 ObjC 消息发送，不产生静态类链接)
 
 @interface CCUIContentModuleContext : NSObject
 - (void)openURL:(NSURL *)url completionHandler:(void (^)(BOOL success))completion;
@@ -18,24 +22,44 @@
 @end
 
 @interface CCUIToggleModule : NSObject
-@property (nonatomic, strong) CCUIContentModuleContext *contentModuleContext;
-@property (nonatomic, assign, getter=isSelected) BOOL selected;
 @property (nonatomic, readonly, copy) UIImage *iconGlyph;
 @property (nonatomic, readonly, copy) UIImage *selectedIconGlyph;
 @property (nonatomic, readonly, copy) UIColor *selectedColor;
+@property (nonatomic, assign, getter=isSelected) BOOL selected;
 - (UIViewController *)contentViewController;
 - (UIViewController *)contentViewControllerForContext:(CCUIContentModuleContext *)context;
 - (void)refreshState;
 @end
 
-@interface LSApplicationWorkspace : NSObject
+// 通过 NSObject 分类声明私有方法签名，编译器直接生成安全 objc_msgSend，无需函数指针强转
+@interface NSObject (HotspotCCPrivateAPI)
+// CCUIConnectivityHotspotViewController / CCUILabeledRoundButtonViewController
+- (BOOL)isDiscoverable;
+- (void)setDiscoverable:(BOOL)discoverable;
+- (BOOL)isEnabled;
+- (void)setEnabled:(BOOL)enabled;
+- (void)buttonTapped:(id)sender;
+- (void)_toggleState;
+- (void)_updateState;
+- (void)_updateDiscoverability;
+- (void)startObservingStateChangesIfNecessary;
+
+// CCUIContentModuleContext / SpringBoard / LSApplicationWorkspace
 + (instancetype)defaultWorkspace;
 - (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options;
-@end
-
-@interface SBControlCenterController : NSObject
 + (instancetype)sharedInstanceIfExists;
 - (void)dismissAnimated:(BOOL)animated;
+- (UIViewController *)_controlCenterViewController;
+- (UIViewController *)viewController;
+
+// CCUIToggleViewController
+- (BOOL)shouldBeginTransitionToExpandedContentModule;
+
+// Swizzle 交换后的原方法占位名（绝不直接调用未交换对象）
+- (void)hcc_orig_setDiscoverable:(BOOL)discoverable;
+- (void)hcc_orig_updateState;
+- (void)hcc_orig_viewWillAppear:(BOOL)animated;
+- (BOOL)hcc_orig_shouldExpand;
 @end
 
 @interface HotspotCCModule : CCUIToggleModule
@@ -46,7 +70,7 @@
 - (void)scheduleRefreshState;
 @end
 
-#pragma mark - 弱引用容器（避免 OBJC_ASSOCIATION_ASSIGN 悬空指针）
+#pragma mark - 弱引用盒子
 
 @interface HotspotCCWeakBox : NSObject
 @property (nonatomic, weak) HotspotCCModule *module;
@@ -58,11 +82,45 @@
 static const void *kHotspotModuleBoxKey = &kHotspotModuleBoxKey;
 static const void *kHotspotGestureHelperKey = &kHotspotGestureHelperKey;
 
-#pragma mark - 原生个人热点驱动层 (直接桥接苹果自带 ConnectivityModule)
+#pragma mark - 100% PAC 安全的 Method Swizzling 工具
+
+static BOOL hcc_safeExchangeMethod(Class targetClass, SEL origSel, Class templateClass, SEL swizSel) {
+    if (!targetClass || !origSel || !templateClass || !swizSel) return NO;
+
+    Method origMethod = class_getInstanceMethod(targetClass, origSel);
+    Method tplMethod = class_getInstanceMethod(templateClass, swizSel);
+    if (!origMethod || !tplMethod) return NO;
+
+    // 防止对同一类重复交换
+    if (class_getInstanceMethod(targetClass, swizSel) != NULL) {
+        return YES;
+    }
+
+    // 把模板方法添加到目标类（使用 IMP -> IMP 原生传递，不发生任何函数指针类型强转）
+    BOOL addedSwiz = class_addMethod(targetClass,
+                                     swizSel,
+                                     method_getImplementation(tplMethod),
+                                     method_getTypeEncoding(tplMethod));
+    if (!addedSwiz) return NO;
+
+    // 若原方法实现在父类中，先将其精确复制到目标类，绝不修改父类方法表
+    class_addMethod(targetClass,
+                    origSel,
+                    method_getImplementation(origMethod),
+                    method_getTypeEncoding(origMethod));
+
+    Method localOrig = class_getInstanceMethod(targetClass, origSel);
+    Method localSwiz = class_getInstanceMethod(targetClass, swizSel);
+    if (!localOrig || !localSwiz) return NO;
+
+    method_exchangeImplementations(localOrig, localSwiz);
+    return YES;
+}
+
+#pragma mark - 原生个人热点控制器桥接（零主动实例化私有 VC）
 
 @interface HotspotCCBackend : NSObject
 @property (nonatomic, weak) id systemHotspotVC;
-@property (nonatomic, strong) id fallbackHotspotVC;
 @property (nonatomic, strong) NSHashTable<HotspotCCModule *> *modules;
 + (instancetype)shared;
 - (void)registerModule:(HotspotCCModule *)module;
@@ -72,60 +130,100 @@ static const void *kHotspotGestureHelperKey = &kHotspotGestureHelperKey;
 - (void)notifyModules;
 @end
 
-static Class gHotspotVCClass = Nil;
-static void (*orig_hotspot_setDiscoverable)(id, SEL, BOOL) = NULL;
-static void (*orig_hotspot_updateState)(id, SEL) = NULL;
-static void (*orig_hotspot_setEnabled)(id, SEL, BOOL) = NULL;
+@interface HotspotCCHookTemplates : NSObject
+@end
 
-static void recordAndNotifyIfHotspot(id obj) {
-    if (!gHotspotVCClass || ![obj isKindOfClass:gHotspotVCClass]) {
-        return;
-    }
-    HotspotCCBackend *backend = [HotspotCCBackend shared];
-    if (obj != backend.fallbackHotspotVC) {
-        backend.systemHotspotVC = obj;
-    }
-    [backend notifyModules];
+static HotspotCCModule *associatedModuleForVC(id vc) {
+    if (!vc) return nil;
+    HotspotCCWeakBox *box = objc_getAssociatedObject(vc, kHotspotModuleBoxKey);
+    return box.module;
 }
 
-static void hook_hotspot_setDiscoverable(id self, SEL _cmd, BOOL discoverable) {
-    if (orig_hotspot_setDiscoverable) {
-        orig_hotspot_setDiscoverable(self, _cmd, discoverable);
-    }
-    recordAndNotifyIfHotspot(self);
-}
+#pragma mark - 长按手势代理
 
-static void hook_hotspot_updateState(id self, SEL _cmd) {
-    if (orig_hotspot_updateState) {
-        orig_hotspot_updateState(self, _cmd);
-    }
-    recordAndNotifyIfHotspot(self);
-}
+@interface HotspotCCGestureHelper : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) HotspotCCModule *module;
+- (void)onLongPress:(UILongPressGestureRecognizer *)gesture;
+@end
 
-static void hook_hotspot_setEnabled(id self, SEL _cmd, BOOL enabled) {
-    if (orig_hotspot_setEnabled) {
-        orig_hotspot_setEnabled(self, _cmd, enabled);
-    }
-    // 严格判断类类型，避免父类方法被其他通讯按钮触发时误记录
-    recordAndNotifyIfHotspot(self);
-}
+@implementation HotspotCCGestureHelper
 
-// 仅当目标类自身实现了方法时才直接替换，避免污染父类；若继承自父类则通过 class_addMethod 隔离覆写
-static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return NO;
-    IMP oldImp = method_getImplementation(m);
-    const char *types = method_getTypeEncoding(m);
-    if (outOrig) *outOrig = oldImp;
-
-    if (class_addMethod(cls, sel, newImp, types)) {
-        // 方法原本定义在父类中，现在已在子类安全添加独立覆写，原父类方法完全不受影响
-        return YES;
-    } else {
-        method_setImplementation(m, newImp);
-        return YES;
+- (void)onLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [self.module handleLongPressOpenSettings];
     }
 }
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+
+@end
+
+static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *module) {
+    if (!vc || !module || !vc.isViewLoaded || !vc.view) return;
+    if (objc_getAssociatedObject(vc, kHotspotGestureHelperKey) != nil) return;
+
+    HotspotCCGestureHelper *helper = [[HotspotCCGestureHelper alloc] init];
+    helper.module = module;
+
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:helper action:@selector(onLongPress:)];
+    lp.minimumPressDuration = 0.42;
+    lp.cancelsTouchesInView = YES;
+    lp.delaysTouchesEnded = YES;
+    lp.delegate = helper;
+
+    [vc.view addGestureRecognizer:lp];
+    objc_setAssociatedObject(vc, kHotspotGestureHelperKey, helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+#pragma mark - Hook 模板类（纯 ObjC 消息转发，零裸函数指针）
+
+@implementation HotspotCCHookTemplates
+
+- (void)hcc_orig_setDiscoverable:(BOOL)discoverable {
+    // 交换后 hcc_orig_setDiscoverable 指向系统原 setDiscoverable:
+    [self hcc_orig_setDiscoverable:discoverable];
+    Class cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
+    if (cls && [self isKindOfClass:cls]) {
+        [HotspotCCBackend shared].systemHotspotVC = self;
+        [[HotspotCCBackend shared] notifyModules];
+    }
+}
+
+- (void)hcc_orig_updateState {
+    // 交换后 hcc_orig_updateState 指向系统原 _updateState
+    [self hcc_orig_updateState];
+    Class cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
+    if (cls && [self isKindOfClass:cls]) {
+        [HotspotCCBackend shared].systemHotspotVC = self;
+        [[HotspotCCBackend shared] notifyModules];
+    }
+}
+
+- (void)hcc_orig_viewWillAppear:(BOOL)animated {
+    // 交换后 hcc_orig_viewWillAppear 指向原 viewWillAppear:
+    [self hcc_orig_viewWillAppear:animated];
+    HotspotCCModule *module = associatedModuleForVC(self);
+    if (module && [self isKindOfClass:[UIViewController class]]) {
+        installLongPressIfNeeded((UIViewController *)self, module);
+        [module handleControlCenterWillAppear];
+    }
+}
+
+- (BOOL)hcc_orig_shouldExpand {
+    HotspotCCModule *module = associatedModuleForVC(self);
+    if (module) {
+        [module handleLongPressOpenSettings];
+        return NO;
+    }
+    return [self hcc_orig_shouldExpand];
+}
+
+@end
+
+#pragma mark - HotspotCCBackend 实现
 
 @implementation HotspotCCBackend
 
@@ -142,7 +240,6 @@ static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOr
     self = [super init];
     if (self) {
         _modules = [NSHashTable weakObjectsHashTable];
-        [self ensureConnectivityBundleAndHooks];
     }
     return self;
 }
@@ -152,103 +249,126 @@ static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOr
     @synchronized (self.modules) {
         [self.modules addObject:module];
     }
-    [self ensureConnectivityBundleAndHooks];
-    [self ensureActiveHotspotController];
 }
 
-- (Class)hotspotControllerClass {
-    Class cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
-    if (!cls) {
-        NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/ControlCenter/Bundles/ConnectivityModule.bundle"];
-        if (bundle && ![bundle isLoaded]) {
-            [bundle load];
-        }
-        cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
-    }
-    if (cls) {
-        gHotspotVCClass = cls;
-    }
-    return cls;
+- (Class)hotspotControllerClassIfLoaded {
+    return NSClassFromString(@"CCUIConnectivityHotspotViewController");
 }
 
-- (void)ensureConnectivityBundleAndHooks {
-    static dispatch_once_t onceToken;
-    Class cls = [self hotspotControllerClass];
+- (void)installHotspotHooksIfPossible {
+    Class cls = [self hotspotControllerClassIfLoaded];
     if (!cls) return;
 
+    static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        swizzleMethodOnExactClass(cls,
-                                  NSSelectorFromString(@"setDiscoverable:"),
-                                  (IMP)hook_hotspot_setDiscoverable,
-                                  (IMP *)&orig_hotspot_setDiscoverable);
-        swizzleMethodOnExactClass(cls,
-                                  NSSelectorFromString(@"_updateState"),
-                                  (IMP)hook_hotspot_updateState,
-                                  (IMP *)&orig_hotspot_updateState);
-        swizzleMethodOnExactClass(cls,
-                                  NSSelectorFromString(@"setEnabled:"),
-                                  (IMP)hook_hotspot_setEnabled,
-                                  (IMP *)&orig_hotspot_setEnabled);
+        hcc_safeExchangeMethod(cls,
+                               @selector(setDiscoverable:),
+                               [HotspotCCHookTemplates class],
+                               @selector(hcc_orig_setDiscoverable:));
+        hcc_safeExchangeMethod(cls,
+                               @selector(_updateState),
+                               [HotspotCCHookTemplates class],
+                               @selector(hcc_orig_updateState));
     });
 }
 
-- (id)ensureActiveHotspotController {
-    Class cls = [self hotspotControllerClass];
+// 递归只读查找控制中心已创建的系统原生 CCUIConnectivityHotspotViewController
+- (id)findViewControllerOfClass:(Class)targetClass inRoot:(UIViewController *)root depth:(int)depth {
+    if (!root || !targetClass || depth > 12) return nil;
+    if ([root isKindOfClass:targetClass]) {
+        return root;
+    }
+    NSArray<UIViewController *> *children = [root.childViewControllers copy];
+    for (UIViewController *child in children) {
+        id found = [self findViewControllerOfClass:targetClass inRoot:child depth:depth + 1];
+        if (found) return found;
+    }
+    if (root.presentedViewController && root.presentedViewController != root) {
+        id found = [self findViewControllerOfClass:targetClass inRoot:root.presentedViewController depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (id)locateSystemHotspotVC {
+    Class cls = [self hotspotControllerClassIfLoaded];
     if (!cls) return nil;
+
+    [self installHotspotHooksIfPossible];
 
     id vc = self.systemHotspotVC;
     if (vc && [vc isKindOfClass:cls]) {
         return vc;
     }
-    if (!self.fallbackHotspotVC) {
-        @try {
-            id created = [[cls alloc] init];
-            if (created && [created isKindOfClass:cls]) {
-                self.fallbackHotspotVC = created;
-                [self activateObservationOnController:created];
-            }
-        } @catch (NSException *e) {
-            NSLog(@"[HotspotCC] 创建原生热点控制器异常: %@", e);
-        }
-    }
-    return self.fallbackHotspotVC;
-}
 
-- (void)activateObservationOnController:(id)vc {
-    if (!vc) return;
     @try {
-        if ([vc isKindOfClass:[UIViewController class]]) {
-            [(UIViewController *)vc loadViewIfNeeded];
+        // 1. 优先从 SBControlCenterController 查找控制中心视图控制器树
+        Class sbCC = NSClassFromString(@"SBControlCenterController");
+        if (sbCC && [sbCC respondsToSelector:@selector(sharedInstanceIfExists)]) {
+            id ctrl = [sbCC sharedInstanceIfExists];
+            UIViewController *rootVC = nil;
+            if (ctrl) {
+                if ([ctrl respondsToSelector:@selector(_controlCenterViewController)]) {
+                    rootVC = [ctrl _controlCenterViewController];
+                } else if ([ctrl respondsToSelector:@selector(viewController)]) {
+                    rootVC = [ctrl viewController];
+                }
+            }
+            if ([rootVC isKindOfClass:[UIViewController class]]) {
+                id found = [self findViewControllerOfClass:cls inRoot:rootVC depth:0];
+                if (found) {
+                    self.systemHotspotVC = found;
+                    return found;
+                }
+            }
         }
-        SEL selStart = NSSelectorFromString(@"startObservingStateChangesIfNecessary");
-        if ([vc respondsToSelector:selStart]) {
-            ((void (*)(id, SEL))objc_msgSend)(vc, selStart);
-        }
-        SEL selUpdDisc = NSSelectorFromString(@"_updateDiscoverability");
-        if ([vc respondsToSelector:selUpdDisc]) {
-            ((void (*)(id, SEL))objc_msgSend)(vc, selUpdDisc);
-        }
-        SEL selUpdState = NSSelectorFromString(@"_updateState");
-        if ([vc respondsToSelector:selUpdState]) {
-            ((void (*)(id, SEL))objc_msgSend)(vc, selUpdState);
+
+        // 2. 备用：扫描当前进程可见窗口的 rootViewController
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                if (!win.rootViewController) continue;
+                id found = [self findViewControllerOfClass:cls inRoot:win.rootViewController depth:0];
+                if (found) {
+                    self.systemHotspotVC = found;
+                    return found;
+                }
+            }
         }
     } @catch (NSException *e) {
-        NSLog(@"[HotspotCC] 激活热点状态监听异常: %@", e);
+        NSLog(@"[HotspotCC] 查找原生热点控制器异常: %@", e);
+    }
+
+    return nil;
+}
+
+- (void)wakeObservationOnController:(id)vc {
+    if (!vc) return;
+    @try {
+        if ([vc respondsToSelector:@selector(startObservingStateChangesIfNecessary)]) {
+            [vc startObservingStateChangesIfNecessary];
+        }
+        if ([vc respondsToSelector:@selector(_updateDiscoverability)]) {
+            [vc _updateDiscoverability];
+        }
+        if ([vc respondsToSelector:@selector(_updateState)]) {
+            [vc _updateState];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[HotspotCC] 刷新热点监听异常: %@", e);
     }
 }
 
 - (BOOL)isHotspotEnabled {
-    id vc = [self ensureActiveHotspotController];
+    id vc = [self locateSystemHotspotVC];
     if (!vc) return NO;
 
     @try {
-        SEL selDisc = NSSelectorFromString(@"isDiscoverable");
-        if ([vc respondsToSelector:selDisc]) {
-            return ((BOOL (*)(id, SEL))objc_msgSend)(vc, selDisc);
+        if ([vc respondsToSelector:@selector(isDiscoverable)]) {
+            return [vc isDiscoverable];
         }
-        SEL selEn = NSSelectorFromString(@"isEnabled");
-        if ([vc respondsToSelector:selEn]) {
-            return ((BOOL (*)(id, SEL))objc_msgSend)(vc, selEn);
+        if ([vc respondsToSelector:@selector(isEnabled)]) {
+            return [vc isEnabled];
         }
     } @catch (NSException *e) {
         NSLog(@"[HotspotCC] 读取热点状态异常: %@", e);
@@ -257,8 +377,10 @@ static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOr
 }
 
 - (void)setHotspotEnabled:(BOOL)enabled {
-    id vc = [self ensureActiveHotspotController];
+    id vc = [self locateSystemHotspotVC];
     if (!vc) return;
+
+    [self wakeObservationOnController:vc];
 
     BOOL current = [self isHotspotEnabled];
     if (current == enabled) {
@@ -267,35 +389,31 @@ static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOr
     }
 
     @try {
-        // 优先走系统原生按钮点击事件，与通讯模块里的个人热点按钮行为 100% 一致
-        SEL selTap = NSSelectorFromString(@"buttonTapped:");
-        SEL selToggle = NSSelectorFromString(@"_toggleState");
-        if ([vc respondsToSelector:selTap]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(vc, selTap, nil);
-        } else if ([vc respondsToSelector:selToggle]) {
-            ((void (*)(id, SEL))objc_msgSend)(vc, selToggle);
+        if ([vc respondsToSelector:@selector(buttonTapped:)]) {
+            [vc buttonTapped:nil];
+        } else if ([vc respondsToSelector:@selector(_toggleState)]) {
+            [vc _toggleState];
         }
     } @catch (NSException *e) {
         NSLog(@"[HotspotCC] 切换热点状态异常: %@", e);
     }
 
-    // 个人热点状态切换为异步流程，分段同步系统最终状态（如无蜂窝网络时自动回弹）
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf refreshFromSystem];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf refreshFromSystem];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf refreshFromSystem];
     });
 }
 
 - (void)refreshFromSystem {
-    id vc = [self ensureActiveHotspotController];
+    id vc = [self locateSystemHotspotVC];
     if (vc) {
-        [self activateObservationOnController:vc];
+        [self wakeObservationOnController:vc];
     }
     [self notifyModules];
 }
@@ -319,108 +437,22 @@ static BOOL swizzleMethodOnExactClass(Class cls, SEL sel, IMP newImp, IMP *outOr
 
 @end
 
-#pragma mark - 磁贴长按手势代理（允许与控制中心原生手势共存）
-
-@interface HotspotCCGestureHelper : NSObject <UIGestureRecognizerDelegate>
-@property (nonatomic, weak) HotspotCCModule *module;
-- (void)onLongPress:(UILongPressGestureRecognizer *)gesture;
-@end
-
-@implementation HotspotCCGestureHelper
-
-- (void)onLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        [self.module handleLongPressOpenSettings];
-    }
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    // 允许与控制中心外层 Haptic Touch / 滚动容器协同识别，确保长按稳定触发
-    return YES;
-}
-
-@end
-
-#pragma mark - CCUIToggleViewController 定向 Hook（仅作用于本模块实例）
-
-static void (*orig_toggleVC_viewDidLoad)(id, SEL) = NULL;
-static void (*orig_toggleVC_viewWillAppear)(id, SEL, BOOL) = NULL;
-static BOOL (*orig_toggleVC_shouldExpand)(id, SEL) = NULL;
-
-static HotspotCCModule *associatedModuleForVC(id vc) {
-    if (!vc) return nil;
-    HotspotCCWeakBox *box = objc_getAssociatedObject(vc, kHotspotModuleBoxKey);
-    return box.module;
-}
-
-static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *module) {
-    if (!vc || !module || !vc.isViewLoaded || !vc.view) return;
-    if (objc_getAssociatedObject(vc, kHotspotGestureHelperKey) != nil) return;
-
-    HotspotCCGestureHelper *helper = [[HotspotCCGestureHelper alloc] init];
-    helper.module = module;
-
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:helper action:@selector(onLongPress:)];
-    lp.minimumPressDuration = 0.42;
-    lp.cancelsTouchesInView = YES;
-    lp.delaysTouchesEnded = YES;
-    lp.delegate = helper;
-
-    [vc.view addGestureRecognizer:lp];
-    objc_setAssociatedObject(vc, kHotspotGestureHelperKey, helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-static void hook_toggleVC_viewDidLoad(id self, SEL _cmd) {
-    if (orig_toggleVC_viewDidLoad) {
-        orig_toggleVC_viewDidLoad(self, _cmd);
-    }
-    HotspotCCModule *module = associatedModuleForVC(self);
-    if (module) {
-        installLongPressIfNeeded((UIViewController *)self, module);
-    }
-}
-
-static void hook_toggleVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
-    if (orig_toggleVC_viewWillAppear) {
-        orig_toggleVC_viewWillAppear(self, _cmd, animated);
-    }
-    HotspotCCModule *module = associatedModuleForVC(self);
-    if (module) {
-        installLongPressIfNeeded((UIViewController *)self, module);
-        [module handleControlCenterWillAppear];
-    }
-}
-
-static BOOL hook_toggleVC_shouldExpand(id self, SEL _cmd) {
-    HotspotCCModule *module = associatedModuleForVC(self);
-    if (module) {
-        // 控制中心原生重按/长按尝试展开时，直接跳转「设置 → 个人热点」并阻止空白卡片展开
-        [module handleLongPressOpenSettings];
-        return NO;
-    }
-    if (orig_toggleVC_shouldExpand) {
-        return orig_toggleVC_shouldExpand(self, _cmd);
-    }
-    return NO;
-}
+#pragma mark - ToggleVC 定向 Hook 安装器
 
 static void ensureToggleViewControllerHooks(Class vcClass) {
     if (!vcClass) return;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        swizzleMethodOnExactClass(vcClass,
-                                  @selector(viewDidLoad),
-                                  (IMP)hook_toggleVC_viewDidLoad,
-                                  (IMP *)&orig_toggleVC_viewDidLoad);
-        swizzleMethodOnExactClass(vcClass,
-                                  @selector(viewWillAppear:),
-                                  (IMP)hook_toggleVC_viewWillAppear,
-                                  (IMP *)&orig_toggleVC_viewWillAppear);
+        hcc_safeExchangeMethod(vcClass,
+                               @selector(viewWillAppear:),
+                               [HotspotCCHookTemplates class],
+                               @selector(hcc_orig_viewWillAppear:));
 
-        SEL selExpand = NSSelectorFromString(@"shouldBeginTransitionToExpandedContentModule");
-        if (!swizzleMethodOnExactClass(vcClass, selExpand, (IMP)hook_toggleVC_shouldExpand, (IMP *)&orig_toggleVC_shouldExpand)) {
-            class_addMethod(vcClass, selExpand, (IMP)hook_toggleVC_shouldExpand, "B@:");
+        if ([vcClass instancesRespondToSelector:@selector(shouldBeginTransitionToExpandedContentModule)]) {
+            hcc_safeExchangeMethod(vcClass,
+                                   @selector(shouldBeginTransitionToExpandedContentModule),
+                                   [HotspotCCHookTemplates class],
+                                   @selector(hcc_orig_shouldExpand));
         }
     });
 }
@@ -432,16 +464,10 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        // init 阶段绝不触发私有类实例化或复杂查找，确保 SpringBoard 启动与添加磁贴 100% 稳定
         [[HotspotCCBackend shared] registerModule:self];
     }
     return self;
-}
-
-- (void)setContentModuleContext:(CCUIContentModuleContext *)contentModuleContext {
-    self.savedContext = contentModuleContext;
-    if ([[self superclass] instancesRespondToSelector:@selector(setContentModuleContext:)]) {
-        [super setContentModuleContext:contentModuleContext];
-    }
 }
 
 - (UIImage *)hotspotSymbolGlyph {
@@ -460,7 +486,7 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (UIColor *)selectedColor {
-    // 与原生控制中心通讯模块个人热点高亮色保持一致（系统绿）
+    // 原生控制中心个人热点高亮绿
     return [UIColor systemGreenColor];
 }
 
@@ -474,19 +500,10 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
         [self scheduleRefreshState];
         return;
     }
-    [super setSelected:selected];
-    [[HotspotCCBackend shared] setHotspotEnabled:selected];
-}
-
-- (void)attachHooksToContentViewController:(UIViewController *)vc {
-    if (!vc) return;
-    HotspotCCWeakBox *box = [[HotspotCCWeakBox alloc] init];
-    box.module = self;
-    objc_setAssociatedObject(vc, kHotspotModuleBoxKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    ensureToggleViewControllerHooks([vc class]);
-    if (vc.isViewLoaded) {
-        installLongPressIfNeeded(vc, self);
+    if ([[self superclass] instancesRespondToSelector:@selector(setSelected:)]) {
+        [super setSelected:selected];
     }
+    [[HotspotCCBackend shared] setHotspotEnabled:selected];
 }
 
 - (UIViewController *)contentViewControllerForContext:(CCUIContentModuleContext *)context {
@@ -496,16 +513,25 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     UIViewController *vc = nil;
     if ([[self superclass] instancesRespondToSelector:@selector(contentViewControllerForContext:)]) {
         vc = [super contentViewControllerForContext:context];
-    } else {
+    } else if ([[self superclass] instancesRespondToSelector:@selector(contentViewController)]) {
         vc = [super contentViewController];
     }
-    [self attachHooksToContentViewController:vc];
-    return vc;
-}
+    if (vc) {
+        HotspotCCWeakBox *box = [[HotspotCCWeakBox alloc] init];
+        box.module = self;
+        objc_setAssociatedObject(vc, kHotspotModuleBoxKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ensureToggleViewControllerHooks([vc class]);
 
-- (UIViewController *)contentViewController {
-    UIViewController *vc = [super contentViewController];
-    [self attachHooksToContentViewController:vc];
+        __weak typeof(vc) weakVC = vc;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongVC = weakVC;
+            HotspotCCModule *strongSelf = weakSelf;
+            if (strongVC && strongSelf) {
+                installLongPressIfNeeded(strongVC, strongSelf);
+            }
+        });
+    }
     return vc;
 }
 
@@ -524,16 +550,16 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (void)dismissControlCenterNow {
-    CCUIContentModuleContext *ctx = self.savedContext ?: self.contentModuleContext;
+    CCUIContentModuleContext *ctx = self.savedContext;
     if (ctx && [ctx respondsToSelector:@selector(dismissControlCenter)]) {
         [ctx dismissControlCenter];
         return;
     }
     Class sbCC = NSClassFromString(@"SBControlCenterController");
     if (sbCC && [sbCC respondsToSelector:@selector(sharedInstanceIfExists)]) {
-        id ctrl = ((id (*)(id, SEL))objc_msgSend)(sbCC, @selector(sharedInstanceIfExists));
+        id ctrl = [sbCC sharedInstanceIfExists];
         if (ctrl && [ctrl respondsToSelector:@selector(dismissAnimated:)]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, @selector(dismissAnimated:), YES);
+            [ctrl dismissAnimated:YES];
         }
     }
 }
@@ -542,10 +568,9 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     @try {
         Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
         if (wsCls && [wsCls respondsToSelector:@selector(defaultWorkspace)]) {
-            id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(defaultWorkspace));
-            SEL selSensitive = NSSelectorFromString(@"openSensitiveURL:withOptions:");
-            if (ws && [ws respondsToSelector:selSensitive]) {
-                ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ws, selSensitive, url, nil);
+            id ws = [wsCls defaultWorkspace];
+            if (ws && [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
+                [ws openSensitiveURL:url withOptions:nil];
             }
         }
     } @catch (NSException *e) {
@@ -561,13 +586,12 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     }
     self.lastLongPressTime = now;
 
-    // 触发清晰但不生硬的原生触觉反馈
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [feedback prepare];
     [feedback impactOccurred];
 
     NSURL *hotspotURL = [NSURL URLWithString:@"prefs:root=INTERNET_TETHERING"];
-    CCUIContentModuleContext *ctx = self.savedContext ?: self.contentModuleContext;
+    CCUIContentModuleContext *ctx = self.savedContext;
 
     if (ctx && [ctx respondsToSelector:@selector(openURL:completionHandler:)]) {
         __weak typeof(self) weakSelf = self;
