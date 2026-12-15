@@ -151,6 +151,11 @@ static HotspotCCModule *associatedModuleForVC(id vc) {
 - (void)onLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self.module handleLongPressOpenSettings];
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled) {
+        if (self.module && (CACurrentMediaTime() - self.module.lastLongPressTime < 3.0)) {
+            self.module.lastLongPressTime = CACurrentMediaTime();
+        }
     }
 }
 
@@ -169,7 +174,7 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     helper.module = module;
 
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:helper action:@selector(onLongPress:)];
-    lp.minimumPressDuration = 0.42;
+    lp.minimumPressDuration = 0.35;
     lp.cancelsTouchesInView = YES;
     lp.delaysTouchesEnded = YES;
     lp.delegate = helper;
@@ -564,19 +569,26 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     }
 }
 
-- (void)openURLViaWorkspaceFallback:(NSURL *)url {
-    @try {
-        Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
-        if (wsCls && [wsCls respondsToSelector:@selector(defaultWorkspace)]) {
+- (void)openHotspotSettingsAsync {
+    // 必须在后台线程调用 LSApplicationWorkspace 的 openSensitiveURL:
+    // 在 SpringBoard 主线程同步调用会触发同线程 XPC 互等死锁（卡顿 3~5 秒并超时失败）
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+            if (!wsCls || ![wsCls respondsToSelector:@selector(defaultWorkspace)]) return;
             id ws = [wsCls defaultWorkspace];
-            if (ws && [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
-                [ws openSensitiveURL:url withOptions:nil];
+            if (!ws || ![ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) return;
+
+            NSURL *primaryURL = [NSURL URLWithString:@"prefs:root=INTERNET_TETHERING"];
+            BOOL ok = [ws openSensitiveURL:primaryURL withOptions:nil];
+            if (!ok) {
+                NSURL *fallbackURL = [NSURL URLWithString:@"App-prefs:root=INTERNET_TETHERING"];
+                [ws openSensitiveURL:fallbackURL withOptions:nil];
             }
+        } @catch (NSException *e) {
+            NSLog(@"[HotspotCC] 打开个人热点设置异常: %@", e);
         }
-    } @catch (NSException *e) {
-        NSLog(@"[HotspotCC] 打开个人热点设置异常: %@", e);
-    }
-    [self dismissControlCenterNow];
+    });
 }
 
 - (void)handleLongPressOpenSettings {
@@ -586,25 +598,19 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     }
     self.lastLongPressTime = now;
 
+    // 1. 立即触觉反馈，手感零延迟
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [feedback prepare];
     [feedback impactOccurred];
 
-    NSURL *hotspotURL = [NSURL URLWithString:@"prefs:root=INTERNET_TETHERING"];
-    CCUIContentModuleContext *ctx = self.savedContext;
+    // 2. 先在主线程启动收起控制中心，避免控制中心窗口动画与设置跳转冲突
+    [self dismissControlCenterNow];
 
-    if (ctx && [ctx respondsToSelector:@selector(openURL:completionHandler:)]) {
-        __weak typeof(self) weakSelf = self;
-        [ctx openURL:hotspotURL completionHandler:^(BOOL success) {
-            if (!success) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf openURLViaWorkspaceFallback:hotspotURL];
-                });
-            }
-        }];
-    } else {
-        [self openURLViaWorkspaceFallback:hotspotURL];
-    }
+    // 3. 延迟 80ms 在后台高优线程拉起「设置 → 个人热点」，彻底避开主线程 XPC 死锁
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf openHotspotSettingsAsync];
+    });
 }
 
 @end

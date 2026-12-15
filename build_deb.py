@@ -13,7 +13,7 @@ import os
 import tarfile
 import time
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 PKG_ID = "com.custom.hotspotcc"
 PKG_NAME = "HotspotCC 个人热点开关"
 BIN_PATH = "build/HotspotCC"
