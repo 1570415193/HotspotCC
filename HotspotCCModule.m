@@ -17,7 +17,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <time.h>
@@ -29,18 +28,20 @@ static const int kHotspotMISStateOn             = 1023;
 static const double kHotspotIdleAutoOffSeconds  = 300.0; // 无连接 5 分钟自动关闭总开关
 static const double kHotspotIdlePollInterval    = 15.0;  // 巡检周期 15 秒
 
-// 返回包含设备休眠时间的单调秒数（锁屏期间正常累计，不受系统改时间影响）
+// 返回包含设备休眠时间的单调秒数（Darwin/iOS 下 CLOCK_MONOTONIC 含锁屏睡眠时间，不受改时间影响）
 static double hcc_bootTimeSeconds(void) {
+#ifdef CLOCK_MONOTONIC
     struct timespec ts;
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
         return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
     }
+#endif
     return [NSDate timeIntervalSinceReferenceDate];
 }
 
 #pragma mark - SCDynamicStore 实时热点遥测读取 (State & Hosts.Current)
 
-typedef const void *HCCDynamicStoreRef;
+typedef CFTypeRef HCCDynamicStoreRef;
 typedef HCCDynamicStoreRef (*HCCSCDynamicStoreCreateFn)(CFAllocatorRef allocator,
                                                         CFStringRef name,
                                                         void *callout,
@@ -61,11 +62,15 @@ static NSDictionary *hcc_copyMISDynamicInfo(void) {
     });
     if (!fnCreate || !fnCopyValue) return nil;
 
-    HCCDynamicStoreRef store = fnCreate(NULL, CFSTR("com.custom.hotspotcc.monitor"), NULL, NULL);
+    HCCDynamicStoreRef store = fnCreate(NULL, (__bridge CFStringRef)@"com.custom.hotspotcc.monitor", NULL, NULL);
     if (!store) return nil;
 
-    CFPropertyListRef val = fnCopyValue(store, CFSTR("com.apple.MobileInternetSharing"));
-    CFRelease(store);
+    CFPropertyListRef val = fnCopyValue(store, (__bridge CFStringRef)@"com.apple.MobileInternetSharing");
+    // 通过 ARC 桥接转移释放 CF 对象，避免显式链接 CoreFoundation
+    {
+        id ownedStore = (__bridge_transfer id)store;
+        (void)ownedStore;
+    }
     if (!val) return nil;
 
     NSDictionary *dict = (__bridge_transfer id)val;
