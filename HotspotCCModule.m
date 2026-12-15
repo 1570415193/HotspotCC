@@ -1,21 +1,78 @@
-// HotspotCCModule.m (v1.0.3)
-// iOS 15/16 Roothide 控制中心独立「个人热点」磁贴模块 (依赖 CCSupport)
+// HotspotCCModule.m (v1.0.5)
+// iOS 15/16 Roothide 控制中心独立「个人热点」完全开关模块 (依赖 CCSupport)
 //
-// 安全设计（专为 A16 / arm64e PAC 设备加固）：
-//   1. 全文件零裸函数指针强转、零 (IMP *)&orig 赋值，所有 Hook 均采用标准
-//      method_exchangeImplementations + 原生 ObjC 消息发送，100% 免疫 arm64e PAC 崩溃。
-//   2. init 阶段不做任何重操作，不主动 alloc/init 系统私有控制器，仅在控制中心展示或点击时
-//      只读定位系统通讯模块中已存在的 CCUIConnectivityHotspotViewController 实例并复用。
-//   3. 单击直接开关个人热点并实时双向同步（原生绿色高亮 + SF Symbol personalhotspot 图标）；
-//      长按磁贴触发原生 Taptic Pop 震动并秒开「设置 → 个人热点」，且从事件源头彻底防止松手误开关。
+// 核心能力：
+//   1. 控制中心开关直接控制「允许其他人加入」总开关 (MISManager 1023/1022) + 可发现广播：
+//      - 打开：允许其他人加入 = 开 + 开启可发现广播（其他设备可直接搜到）+ 开启广播保活
+//      - 关闭：关闭可发现广播 + 允许其他人加入 = 关（其他设备彻底搜不到，进出设置页保持关闭）
+//   2. 无连接 5 分钟自动关闭总开关：
+//      - 仅在热点开启时每 15 秒轻量检测连接数（Hosts.Current，涵盖 Wi-Fi/USB/蓝牙）；
+//      - 有设备连接时清零计时，断开后无连接持续满 5 分钟（含锁屏休眠时间）自动彻底关闭总开关；
+//      - 热点关闭后自动销毁定时器，平时零后台耗电。
+//   3. 长按进「设置 → 个人热点」：
+//      - 持久强引用预热 UIImpactFeedbackGenerator (Heavy)，零延迟必震；
+//      - 从 UIControl 源头取消追踪，绝不改动当前开关状态，仅查看设置。
+//   4. 专为 A16 (arm64e PAC) 加固：ObjC Hook 零裸函数指针强转，100% 免疫 PAC 崩溃。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <AudioToolbox/AudioToolbox.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
+#import <time.h>
 
-#pragma mark - Private Interfaces (仅用于标准 ObjC 消息发送，不产生静态类链接)
+#pragma mark - 常量定义
+
+static const int kHotspotMISStateOff            = 1022;
+static const int kHotspotMISStateOn             = 1023;
+static const double kHotspotIdleAutoOffSeconds  = 300.0; // 无连接 5 分钟自动关闭总开关
+static const double kHotspotIdlePollInterval    = 15.0;  // 巡检周期 15 秒
+
+// 返回包含设备休眠时间的单调秒数（锁屏期间正常累计，不受系统改时间影响）
+static double hcc_bootTimeSeconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    }
+    return [NSDate timeIntervalSinceReferenceDate];
+}
+
+#pragma mark - SCDynamicStore 实时热点遥测读取 (State & Hosts.Current)
+
+typedef const void *HCCDynamicStoreRef;
+typedef HCCDynamicStoreRef (*HCCSCDynamicStoreCreateFn)(CFAllocatorRef allocator,
+                                                        CFStringRef name,
+                                                        void *callout,
+                                                        void *context);
+typedef CFPropertyListRef (*HCCSCDynamicStoreCopyValueFn)(HCCDynamicStoreRef store,
+                                                          CFStringRef key);
+
+static NSDictionary *hcc_copyMISDynamicInfo(void) {
+    static HCCSCDynamicStoreCreateFn fnCreate = NULL;
+    static HCCSCDynamicStoreCopyValueFn fnCopyValue = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+        if (handle) {
+            fnCreate = (HCCSCDynamicStoreCreateFn)dlsym(handle, "SCDynamicStoreCreate");
+            fnCopyValue = (HCCSCDynamicStoreCopyValueFn)dlsym(handle, "SCDynamicStoreCopyValue");
+        }
+    });
+    if (!fnCreate || !fnCopyValue) return nil;
+
+    HCCDynamicStoreRef store = fnCreate(NULL, CFSTR("com.custom.hotspotcc.monitor"), NULL, NULL);
+    if (!store) return nil;
+
+    CFPropertyListRef val = fnCopyValue(store, CFSTR("com.apple.MobileInternetSharing"));
+    CFRelease(store);
+    if (!val) return nil;
+
+    NSDictionary *dict = (__bridge_transfer id)val;
+    return [dict isKindOfClass:[NSDictionary class]] ? dict : nil;
+}
+
+#pragma mark - Private Interfaces (纯标准 ObjC 消息发送，零静态链接私有类)
 
 @interface CCUIContentModuleContext : NSObject
 - (void)openURL:(NSURL *)url completionHandler:(void (^)(BOOL success))completion;
@@ -32,20 +89,25 @@
 - (void)refreshState;
 @end
 
-// 通过 NSObject 分类声明私有方法签名，编译器直接生成安全 objc_msgSend，无需函数指针强转
 @interface NSObject (HotspotCCPrivateAPI)
-// CCUIConnectivityHotspotViewController / CCUILabeledRoundButtonViewController
+// MISManager (WirelessModemSettings.bundle) —— 控制「允许其他人加入」总开关
++ (instancetype)sharedManager;
+- (void)getState:(int *)state andReason:(int *)reason;
+- (void)readMISState:(int *)state andReason:(int *)reason;
+- (void)setState:(int)state;
+
+// CCUIConnectivityHotspotViewController —— 控制可发现广播 (Discoverability)
 - (BOOL)isDiscoverable;
 - (void)setDiscoverable:(BOOL)discoverable;
 - (BOOL)isEnabled;
-- (void)setEnabled:(BOOL)enabled;
+- (unsigned long long)connections;
 - (void)buttonTapped:(id)sender;
 - (void)_toggleState;
 - (void)_updateState;
 - (void)_updateDiscoverability;
 - (void)startObservingStateChangesIfNecessary;
 
-// CCUIContentModuleContext / SpringBoard / LSApplicationWorkspace
+// SpringBoard / LSApplicationWorkspace
 + (instancetype)defaultWorkspace;
 - (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options;
 + (instancetype)sharedInstanceIfExists;
@@ -56,7 +118,7 @@
 // CCUIToggleViewController
 - (BOOL)shouldBeginTransitionToExpandedContentModule;
 
-// Swizzle 交换后的原方法占位名（绝不直接调用未交换对象）
+// Swizzle 交换后的原方法占位名
 - (void)hcc_orig_setDiscoverable:(BOOL)discoverable;
 - (void)hcc_orig_updateState;
 - (void)hcc_orig_viewWillAppear:(BOOL)animated;
@@ -66,6 +128,7 @@
 @interface HotspotCCModule : CCUIToggleModule
 @property (nonatomic, strong) CCUIContentModuleContext *savedContext;
 @property (nonatomic, weak) UIViewController *savedContentVC;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *impactGenerator;
 @property (nonatomic, assign) CFTimeInterval lastLongPressTime;
 @property (nonatomic, assign) BOOL isHandlingLongPress;
 - (void)handleLongPressOpenSettings;
@@ -86,7 +149,7 @@
 static const void *kHotspotModuleBoxKey = &kHotspotModuleBoxKey;
 static const void *kHotspotGestureHelperKey = &kHotspotGestureHelperKey;
 
-#pragma mark - 100% PAC 安全的 Method Swizzling 工具
+#pragma mark - 100% PAC 安全的 Method Swizzling
 
 static BOOL hcc_safeExchangeMethod(Class targetClass, SEL origSel, Class templateClass, SEL swizSel) {
     if (!targetClass || !origSel || !templateClass || !swizSel) return NO;
@@ -95,19 +158,16 @@ static BOOL hcc_safeExchangeMethod(Class targetClass, SEL origSel, Class templat
     Method tplMethod = class_getInstanceMethod(templateClass, swizSel);
     if (!origMethod || !tplMethod) return NO;
 
-    // 防止对同一类重复交换
     if (class_getInstanceMethod(targetClass, swizSel) != NULL) {
         return YES;
     }
 
-    // 把模板方法添加到目标类（使用 IMP -> IMP 原生传递，不发生任何函数指针类型强转）
     BOOL addedSwiz = class_addMethod(targetClass,
                                      swizSel,
                                      method_getImplementation(tplMethod),
                                      method_getTypeEncoding(tplMethod));
     if (!addedSwiz) return NO;
 
-    // 若原方法实现在父类中，先将其精确复制到目标类，绝不修改父类方法表
     class_addMethod(targetClass,
                     origSel,
                     method_getImplementation(origMethod),
@@ -121,17 +181,24 @@ static BOOL hcc_safeExchangeMethod(Class targetClass, SEL origSel, Class templat
     return YES;
 }
 
-#pragma mark - 原生个人热点控制器桥接（零主动实例化私有 VC）
+#pragma mark - 个人热点完全开关、保活与 5 分钟无连接自动关闭驱动层
 
 @interface HotspotCCBackend : NSObject
 @property (nonatomic, weak) id systemHotspotVC;
 @property (nonatomic, strong) NSHashTable<HotspotCCModule *> *modules;
+@property (nonatomic, assign) BOOL misBundleAttempted;
+@property (nonatomic, assign) BOOL keepAliveDiscoverable;
+@property (nonatomic, assign) CFTimeInterval lastKeepAliveKickTime;
+@property (nonatomic, assign) CFTimeInterval lastUserActionTime;
+@property (nonatomic, strong) dispatch_source_t idleCheckTimer;
+@property (nonatomic, assign) double idleStartBootTime; // 0 表示有连接或未开启计时
 + (instancetype)shared;
 - (void)registerModule:(HotspotCCModule *)module;
 - (BOOL)isHotspotEnabled;
 - (void)setHotspotEnabled:(BOOL)enabled;
 - (void)refreshFromSystem;
 - (void)notifyModules;
+- (void)handleDiscoverabilityChangedOnController:(id)vc discoverable:(BOOL)discoverable;
 @end
 
 @interface HotspotCCHookTemplates : NSObject
@@ -186,32 +253,32 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     objc_setAssociatedObject(vc, kHotspotGestureHelperKey, helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-#pragma mark - Hook 模板类（纯 ObjC 消息转发，零裸函数指针）
+#pragma mark - Hook 模板类（纯 ObjC 消息转发）
 
 @implementation HotspotCCHookTemplates
 
 - (void)hcc_orig_setDiscoverable:(BOOL)discoverable {
-    // 交换后 hcc_orig_setDiscoverable 指向系统原 setDiscoverable:
     [self hcc_orig_setDiscoverable:discoverable];
     Class cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
     if (cls && [self isKindOfClass:cls]) {
-        [HotspotCCBackend shared].systemHotspotVC = self;
-        [[HotspotCCBackend shared] notifyModules];
+        HotspotCCBackend *backend = [HotspotCCBackend shared];
+        backend.systemHotspotVC = self;
+        [backend handleDiscoverabilityChangedOnController:self discoverable:discoverable];
+        [backend notifyModules];
     }
 }
 
 - (void)hcc_orig_updateState {
-    // 交换后 hcc_orig_updateState 指向系统原 _updateState
     [self hcc_orig_updateState];
     Class cls = NSClassFromString(@"CCUIConnectivityHotspotViewController");
     if (cls && [self isKindOfClass:cls]) {
-        [HotspotCCBackend shared].systemHotspotVC = self;
-        [[HotspotCCBackend shared] notifyModules];
+        HotspotCCBackend *backend = [HotspotCCBackend shared];
+        backend.systemHotspotVC = self;
+        [backend notifyModules];
     }
 }
 
 - (void)hcc_orig_viewWillAppear:(BOOL)animated {
-    // 交换后 hcc_orig_viewWillAppear 指向原 viewWillAppear:
     [self hcc_orig_viewWillAppear:animated];
     HotspotCCModule *module = associatedModuleForVC(self);
     if (module && [self isKindOfClass:[UIViewController class]]) {
@@ -248,8 +315,41 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     self = [super init];
     if (self) {
         _modules = [NSHashTable weakObjectsHashTable];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onMISStateChangedNotification:)
+                                                     name:@"MISManagerStateChangedNotification"
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onSpringBoardBecameActive:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)onMISStateChangedNotification:(NSNotification *)note {
+    BOOL misOn = NO;
+    if ([self queryMISState:&misOn]) {
+        if (misOn) {
+            [self startIdleMonitorIfNeeded];
+        } else {
+            self.keepAliveDiscoverable = NO;
+            [self stopIdleMonitor];
+        }
+    }
+    [self notifyModules];
+}
+
+- (void)onSpringBoardBecameActive:(NSNotification *)note {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        HotspotCCBackend *s = weakSelf;
+        if (!s) return;
+        [s checkIdleAutoShutoffNow];
+        if (s.keepAliveDiscoverable) {
+            [s refreshFromSystem];
+        }
+    });
 }
 
 - (void)registerModule:(HotspotCCModule *)module {
@@ -258,6 +358,224 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
         [self.modules addObject:module];
     }
 }
+
+#pragma mark 无连接 5 分钟自动关闭总开关
+
+// 返回当前连接设备数；-1 表示读取失败（读取失败时绝不误关热点）
+- (NSInteger)currentConnectedClientCount {
+    NSInteger count = -1;
+
+    // 1. 最权威来源：SCDynamicStore("com.apple.MobileInternetSharing") -> Hosts.Current
+    @try {
+        NSDictionary *info = hcc_copyMISDynamicInfo();
+        if (info) {
+            NSDictionary *hosts = info[@"Hosts"];
+            if ([hosts isKindOfClass:[NSDictionary class]]) {
+                NSNumber *cur = hosts[@"Current"];
+                if ([cur isKindOfClass:[NSNumber class]]) {
+                    count = [cur integerValue];
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[HotspotCC] 读取热点连接数异常: %@", e);
+    }
+
+    // 2. 交叉校验：若原生控制器明确报告有连接，取较大值防止误关
+    id vc = self.systemHotspotVC;
+    if (vc) {
+        @try {
+            if ([vc respondsToSelector:@selector(connections)]) {
+                NSInteger vcCount = (NSInteger)[vc connections];
+                if (vcCount > count) {
+                    count = vcCount;
+                }
+            }
+        } @catch (NSException *e) {
+        }
+    }
+
+    return count;
+}
+
+- (void)startIdleMonitorIfNeeded {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startIdleMonitorIfNeeded];
+        });
+        return;
+    }
+
+    if (self.idleCheckTimer) return;
+
+    // 若当前无连接，立即记录空闲起始时刻（CLOCK_BOOTTIME 包含锁屏时间）
+    NSInteger curClients = [self currentConnectedClientCount];
+    if (curClients == 0) {
+        if (self.idleStartBootTime <= 0.0) {
+            self.idleStartBootTime = hcc_bootTimeSeconds();
+        }
+    } else {
+        self.idleStartBootTime = 0.0;
+    }
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHotspotIdlePollInterval * NSEC_PER_SEC)),
+                              (uint64_t)(kHotspotIdlePollInterval * NSEC_PER_SEC),
+                              (uint64_t)(2.0 * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf checkIdleAutoShutoffNow];
+    });
+    self.idleCheckTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)stopIdleMonitor {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopIdleMonitor];
+        });
+        return;
+    }
+    if (self.idleCheckTimer) {
+        dispatch_source_cancel(self.idleCheckTimer);
+        self.idleCheckTimer = nil;
+    }
+    self.idleStartBootTime = 0.0;
+}
+
+- (void)checkIdleAutoShutoffNow {
+    BOOL misOn = NO;
+    if (![self queryMISState:&misOn] || !misOn) {
+        // 总开关已关闭，彻底停止定时器实现零耗电
+        self.keepAliveDiscoverable = NO;
+        [self stopIdleMonitor];
+        return;
+    }
+
+    NSInteger clients = [self currentConnectedClientCount];
+    if (clients < 0) {
+        // 读取连接数失败时保守处理，绝不误关热点
+        return;
+    }
+
+    if (clients > 0) {
+        // 有设备连接：清零空闲计时
+        self.idleStartBootTime = 0.0;
+        return;
+    }
+
+    // 当前明确为 0 个连接
+    double now = hcc_bootTimeSeconds();
+    if (self.idleStartBootTime <= 0.0) {
+        self.idleStartBootTime = now;
+        return;
+    }
+
+    double elapsed = now - self.idleStartBootTime;
+    if (elapsed >= kHotspotIdleAutoOffSeconds) {
+        // 关闭前二次确认确实为 0 连接，避免误杀刚接入的设备
+        if ([self currentConnectedClientCount] == 0) {
+            NSLog(@"[HotspotCC] 个人热点已无连接 %.0f 秒，自动关闭总开关", elapsed);
+            [self setHotspotEnabled:NO];
+        } else {
+            self.idleStartBootTime = 0.0;
+        }
+    }
+}
+
+#pragma mark MISManager 总开关读写（「允许其他人加入」）
+
+- (id)misManagerIfAvailable {
+    @try {
+        Class cls = NSClassFromString(@"MISManager");
+        if (!cls && !self.misBundleAttempted) {
+            self.misBundleAttempted = YES;
+            NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/PreferenceBundles/WirelessModemSettings.bundle"];
+            if (bundle && ![bundle isLoaded]) {
+                [bundle load];
+            }
+            cls = NSClassFromString(@"MISManager");
+        }
+        if (cls && [cls respondsToSelector:@selector(sharedManager)]) {
+            return [cls sharedManager];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[HotspotCC] 加载 MISManager 异常: %@", e);
+    }
+    return nil;
+}
+
+- (BOOL)queryMISState:(BOOL *)outIsOn {
+    // 1. 优先通过 SCDynamicStore 无延迟读取系统当前真实 State (1023/1022)
+    @try {
+        NSDictionary *info = hcc_copyMISDynamicInfo();
+        if (info) {
+            NSNumber *stateNum = info[@"State"];
+            if ([stateNum isKindOfClass:[NSNumber class]]) {
+                int s = [stateNum intValue];
+                if (s == kHotspotMISStateOn || s == kHotspotMISStateOff) {
+                    if (outIsOn) *outIsOn = (s == kHotspotMISStateOn);
+                    return YES;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+    }
+
+    // 2. 备用：通过 MISManager 查询
+    id mgr = [self misManagerIfAvailable];
+    if (!mgr) return NO;
+
+    @try {
+        int state = 0;
+        int reason = 0;
+        if ([mgr respondsToSelector:@selector(readMISState:andReason:)]) {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:@selector(readMISState:andReason:)];
+            if (sig && sig.numberOfArguments == 4) {
+                [mgr readMISState:&state andReason:&reason];
+                if (state == kHotspotMISStateOn || state == kHotspotMISStateOff) {
+                    if (outIsOn) *outIsOn = (state == kHotspotMISStateOn);
+                    return YES;
+                }
+            }
+        }
+        if ([mgr respondsToSelector:@selector(getState:andReason:)]) {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:@selector(getState:andReason:)];
+            if (sig && sig.numberOfArguments == 4) {
+                [mgr getState:&state andReason:&reason];
+                if (state == kHotspotMISStateOn || state == kHotspotMISStateOff) {
+                    if (outIsOn) *outIsOn = (state == kHotspotMISStateOn);
+                    return YES;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[HotspotCC] 读取 MISState 异常: %@", e);
+    }
+    return NO;
+}
+
+- (BOOL)applyMISState:(BOOL)enabled {
+    id mgr = [self misManagerIfAvailable];
+    if (!mgr) return NO;
+
+    @try {
+        if ([mgr respondsToSelector:@selector(setState:)]) {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:@selector(setState:)];
+            if (sig && sig.numberOfArguments == 3) {
+                [mgr setState:(enabled ? kHotspotMISStateOn : kHotspotMISStateOff)];
+                return YES;
+            }
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[HotspotCC] 设置 MISState 异常: %@", e);
+    }
+    return NO;
+}
+
+#pragma mark 原生通讯模块热点控制器定位与广播保活
 
 - (Class)hotspotControllerClassIfLoaded {
     return NSClassFromString(@"CCUIConnectivityHotspotViewController");
@@ -280,7 +598,6 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     });
 }
 
-// 递归只读查找控制中心已创建的系统原生 CCUIConnectivityHotspotViewController
 - (id)findViewControllerOfClass:(Class)targetClass inRoot:(UIViewController *)root depth:(int)depth {
     if (!root || !targetClass || depth > 12) return nil;
     if ([root isKindOfClass:targetClass]) {
@@ -310,7 +627,6 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     }
 
     @try {
-        // 1. 优先从 SBControlCenterController 查找控制中心视图控制器树
         Class sbCC = NSClassFromString(@"SBControlCenterController");
         if (sbCC && [sbCC respondsToSelector:@selector(sharedInstanceIfExists)]) {
             id ctrl = [sbCC sharedInstanceIfExists];
@@ -331,7 +647,6 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
             }
         }
 
-        // 2. 备用：扫描当前进程可见窗口的 rootViewController
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *win in ((UIWindowScene *)scene).windows) {
@@ -367,10 +682,8 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     }
 }
 
-- (BOOL)isHotspotEnabled {
-    id vc = [self locateSystemHotspotVC];
+- (BOOL)isControllerDiscoverable:(id)vc {
     if (!vc) return NO;
-
     @try {
         if ([vc respondsToSelector:@selector(isDiscoverable)]) {
             return [vc isDiscoverable];
@@ -379,22 +692,15 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
             return [vc isEnabled];
         }
     } @catch (NSException *e) {
-        NSLog(@"[HotspotCC] 读取热点状态异常: %@", e);
+        NSLog(@"[HotspotCC] 读取广播状态异常: %@", e);
     }
     return NO;
 }
 
-- (void)setHotspotEnabled:(BOOL)enabled {
-    id vc = [self locateSystemHotspotVC];
+- (void)ensureDiscoverableState:(BOOL)wantDiscoverable onController:(id)vc {
     if (!vc) return;
-
-    [self wakeObservationOnController:vc];
-
-    BOOL current = [self isHotspotEnabled];
-    if (current == enabled) {
-        [self notifyModules];
-        return;
-    }
+    BOOL curDisc = [self isControllerDiscoverable:vc];
+    if (curDisc == wantDiscoverable) return;
 
     @try {
         if ([vc respondsToSelector:@selector(buttonTapped:)]) {
@@ -403,25 +709,136 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
             [vc _toggleState];
         }
     } @catch (NSException *e) {
-        NSLog(@"[HotspotCC] 切换热点状态异常: %@", e);
+        NSLog(@"[HotspotCC] 切换可发现广播异常: %@", e);
+    }
+}
+
+// 广播保活：当总开关开着且处于保活期（未超 5 分钟无连接），系统停止广播时自动拉回
+- (void)handleDiscoverabilityChangedOnController:(id)vc discoverable:(BOOL)discoverable {
+    if (discoverable || !self.keepAliveDiscoverable) return;
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - self.lastUserActionTime < 1.2) return;
+    if (now - self.lastKeepAliveKickTime < 2.0) return;
+
+    BOOL misOn = NO;
+    if (![self queryMISState:&misOn] || !misOn) {
+        self.keepAliveDiscoverable = NO;
+        [self stopIdleMonitor];
+        return;
     }
 
+    self.lastKeepAliveKickTime = now;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf refreshFromSystem];
+    __weak id weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        HotspotCCBackend *strongSelf = weakSelf;
+        id strongVC = weakVC;
+        if (!strongSelf || !strongVC || !strongSelf.keepAliveDiscoverable) return;
+
+        BOOL stillOn = NO;
+        if ([strongSelf queryMISState:&stillOn] && stillOn) {
+            [strongSelf ensureDiscoverableState:YES onController:strongVC];
+            [strongSelf notifyModules];
+        } else {
+            strongSelf.keepAliveDiscoverable = NO;
+            [strongSelf stopIdleMonitor];
+        }
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf refreshFromSystem];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf refreshFromSystem];
-    });
+}
+
+#pragma mark 统一对外开关接口
+
+- (BOOL)isHotspotEnabled {
+    BOOL misOn = NO;
+    if ([self queryMISState:&misOn]) {
+        return misOn;
+    }
+    id vc = [self locateSystemHotspotVC];
+    return [self isControllerDiscoverable:vc];
+}
+
+- (void)setHotspotEnabled:(BOOL)enabled {
+    self.lastUserActionTime = CACurrentMediaTime();
+    id vc = [self locateSystemHotspotVC];
+    if (vc) {
+        [self wakeObservationOnController:vc];
+    }
+
+    if (enabled) {
+        // === 完全开启：允许其他人加入 = 开 + 可发现广播 = 开 + 启用保活 + 启动 5 分钟无连接监控 ===
+        self.keepAliveDiscoverable = YES;
+        self.idleStartBootTime = hcc_bootTimeSeconds(); // 从此刻起算无连接超时
+        [self applyMISState:YES];
+        if (vc) {
+            [self ensureDiscoverableState:YES onController:vc];
+        }
+        [self startIdleMonitorIfNeeded];
+
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            HotspotCCBackend *s = weakSelf;
+            if (!s || !s.keepAliveDiscoverable) return;
+            BOOL misOn = NO;
+            if ([s queryMISState:&misOn] && !misOn) {
+                [s applyMISState:YES];
+            }
+            id curVC = [s locateSystemHotspotVC];
+            if (curVC) {
+                [s wakeObservationOnController:curVC];
+                [s ensureDiscoverableState:YES onController:curVC];
+            }
+            [s notifyModules];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.00 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf refreshFromSystem];
+        });
+    } else {
+        // === 完全关闭：停用保活 + 停定时器 + 停广播 + 允许其他人加入 = 关 ===
+        self.keepAliveDiscoverable = NO;
+        [self stopIdleMonitor];
+        if (vc) {
+            [self ensureDiscoverableState:NO onController:vc];
+        }
+        [self applyMISState:NO];
+
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            HotspotCCBackend *s = weakSelf;
+            if (!s || s.keepAliveDiscoverable) return;
+            BOOL misOn = NO;
+            if ([s queryMISState:&misOn] && misOn) {
+                [s applyMISState:NO];
+            }
+            [s notifyModules];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf refreshFromSystem];
+        });
+    }
+
+    [self notifyModules];
 }
 
 - (void)refreshFromSystem {
     id vc = [self locateSystemHotspotVC];
     if (vc) {
         [self wakeObservationOnController:vc];
+    }
+
+    BOOL misOn = NO;
+    if ([self queryMISState:&misOn]) {
+        if (!misOn) {
+            self.keepAliveDiscoverable = NO;
+            [self stopIdleMonitor];
+        } else {
+            [self startIdleMonitorIfNeeded];
+            [self checkIdleAutoShutoffNow];
+            // 二次确认未被刚刚的超时检查关闭
+            if (self.keepAliveDiscoverable && vc && ![self isControllerDiscoverable:vc]) {
+                [self handleDiscoverabilityChangedOnController:vc discoverable:NO];
+            }
+        }
     }
     [self notifyModules];
 }
@@ -472,10 +889,16 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        // init 阶段绝不触发私有类实例化或复杂查找，确保 SpringBoard 启动与添加磁贴 100% 稳定
         [[HotspotCCBackend shared] registerModule:self];
     }
     return self;
+}
+
+- (UIImpactFeedbackGenerator *)ensureImpactGenerator {
+    if (!self.impactGenerator) {
+        self.impactGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+    }
+    return self.impactGenerator;
 }
 
 - (UIImage *)hotspotSymbolGlyph {
@@ -494,7 +917,6 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (UIColor *)selectedColor {
-    // 原生控制中心个人热点高亮绿
     return [UIColor systemGreenColor];
 }
 
@@ -503,7 +925,6 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (void)setSelected:(BOOL)selected {
-    // 若正在处理长按或刚结束长按，彻底屏蔽松手触发的单击切换
     if (self.isHandlingLongPress || (CACurrentMediaTime() - self.lastLongPressTime < 1.2)) {
         [self scheduleRefreshState];
         return;
@@ -556,6 +977,7 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 
 - (void)handleControlCenterWillAppear {
     self.isHandlingLongPress = NO;
+    [[self ensureImpactGenerator] prepare];
     [[HotspotCCBackend shared] refreshFromSystem];
 }
 
@@ -596,8 +1018,6 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (void)openHotspotSettingsAsync {
-    // 必须在后台线程调用 LSApplicationWorkspace 的 openSensitiveURL:
-    // 在 SpringBoard 主线程同步调用会触发同线程 XPC 互等死锁（卡顿 3~5 秒并超时失败）
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
             Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
@@ -625,19 +1045,21 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     self.isHandlingLongPress = YES;
     self.lastLongPressTime = now;
 
-    // 1. 立即从 UIControl 事件源头取消按钮触摸追踪，彻底杜绝松手误触单击开关
+    // 1. 从事件源头取消按钮触摸追踪，绝不改动任何热点开关状态
     UIViewController *vc = self.savedContentVC;
     if (vc && vc.isViewLoaded) {
         [self cancelControlTrackingInView:vc.view];
     }
 
-    // 2. 调用系统 Taptic Engine 原生 Pop 震动 (1520)，在 SpringBoard 中零延迟必震
-    AudioServicesPlaySystemSound(1520);
+    // 2. 持久强引用预热的原生 Heavy Taptic 震动（满强度，零延迟，不受静音影响）
+    UIImpactFeedbackGenerator *gen = [self ensureImpactGenerator];
+    [gen impactOccurredWithIntensity:1.0];
+    [gen prepare];
 
-    // 3. 先在主线程启动收起控制中心，避免控制中心窗口动画与设置跳转冲突
+    // 3. 先在主线程启动收起控制中心
     [self dismissControlCenterNow];
 
-    // 4. 延迟 80ms 在后台高优线程拉起「设置 → 个人热点」，彻底避开主线程 XPC 死锁
+    // 4. 80ms 后在后台高优线程拉起「设置 → 个人热点」纯查看当前状态
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf openHotspotSettingsAsync];
