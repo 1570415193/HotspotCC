@@ -1,4 +1,4 @@
-// HotspotCCModule.m (v1.0.1)
+// HotspotCCModule.m (v1.0.3)
 // iOS 15/16 Roothide 控制中心独立「个人热点」磁贴模块 (依赖 CCSupport)
 //
 // 安全设计（专为 A16 / arm64e PAC 设备加固）：
@@ -7,11 +7,12 @@
 //   2. init 阶段不做任何重操作，不主动 alloc/init 系统私有控制器，仅在控制中心展示或点击时
 //      只读定位系统通讯模块中已存在的 CCUIConnectivityHotspotViewController 实例并复用。
 //   3. 单击直接开关个人热点并实时双向同步（原生绿色高亮 + SF Symbol personalhotspot 图标）；
-//      长按磁贴触发触觉反馈并直达「设置 → 个人热点」，且防松手误开关。
+//      长按磁贴触发原生 Taptic Pop 震动并秒开「设置 → 个人热点」，且从事件源头彻底防止松手误开关。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 
 #pragma mark - Private Interfaces (仅用于标准 ObjC 消息发送，不产生静态类链接)
@@ -64,8 +65,11 @@
 
 @interface HotspotCCModule : CCUIToggleModule
 @property (nonatomic, strong) CCUIContentModuleContext *savedContext;
+@property (nonatomic, weak) UIViewController *savedContentVC;
 @property (nonatomic, assign) CFTimeInterval lastLongPressTime;
+@property (nonatomic, assign) BOOL isHandlingLongPress;
 - (void)handleLongPressOpenSettings;
+- (void)handleLongPressEnded;
 - (void)handleControlCenterWillAppear;
 - (void)scheduleRefreshState;
 @end
@@ -152,10 +156,9 @@ static HotspotCCModule *associatedModuleForVC(id vc) {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self.module handleLongPressOpenSettings];
     } else if (gesture.state == UIGestureRecognizerStateEnded ||
-               gesture.state == UIGestureRecognizerStateCancelled) {
-        if (self.module && (CACurrentMediaTime() - self.module.lastLongPressTime < 3.0)) {
-            self.module.lastLongPressTime = CACurrentMediaTime();
-        }
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        [self.module handleLongPressEnded];
     }
 }
 
@@ -500,8 +503,8 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (void)setSelected:(BOOL)selected {
-    // 若刚刚触发了长按跳转设置页，0.85 秒内屏蔽松手导致的误触单击
-    if (CACurrentMediaTime() - self.lastLongPressTime < 0.85) {
+    // 若正在处理长按或刚结束长按，彻底屏蔽松手触发的单击切换
+    if (self.isHandlingLongPress || (CACurrentMediaTime() - self.lastLongPressTime < 1.2)) {
         [self scheduleRefreshState];
         return;
     }
@@ -522,6 +525,7 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
         vc = [super contentViewController];
     }
     if (vc) {
+        self.savedContentVC = vc;
         HotspotCCWeakBox *box = [[HotspotCCWeakBox alloc] init];
         box.module = self;
         objc_setAssociatedObject(vc, kHotspotModuleBoxKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -551,7 +555,29 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 }
 
 - (void)handleControlCenterWillAppear {
+    self.isHandlingLongPress = NO;
     [[HotspotCCBackend shared] refreshFromSystem];
+}
+
+- (void)cancelControlTrackingInView:(UIView *)view {
+    if (!view) return;
+    if ([view isKindOfClass:[UIControl class]]) {
+        UIControl *ctrl = (UIControl *)view;
+        [ctrl cancelTrackingWithEvent:nil];
+        ctrl.highlighted = NO;
+    }
+    for (UIView *sub in view.subviews) {
+        [self cancelControlTrackingInView:sub];
+    }
+}
+
+- (void)handleLongPressEnded {
+    if (!self.isHandlingLongPress) return;
+    self.lastLongPressTime = CACurrentMediaTime();
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        weakSelf.isHandlingLongPress = NO;
+    });
 }
 
 - (void)dismissControlCenterNow {
@@ -593,20 +619,25 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
 
 - (void)handleLongPressOpenSettings {
     CFTimeInterval now = CACurrentMediaTime();
-    if (now - self.lastLongPressTime < 0.85) {
+    if (self.isHandlingLongPress || (now - self.lastLongPressTime < 0.85)) {
         return;
     }
+    self.isHandlingLongPress = YES;
     self.lastLongPressTime = now;
 
-    // 1. 立即触觉反馈，手感零延迟
-    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [feedback prepare];
-    [feedback impactOccurred];
+    // 1. 立即从 UIControl 事件源头取消按钮触摸追踪，彻底杜绝松手误触单击开关
+    UIViewController *vc = self.savedContentVC;
+    if (vc && vc.isViewLoaded) {
+        [self cancelControlTrackingInView:vc.view];
+    }
 
-    // 2. 先在主线程启动收起控制中心，避免控制中心窗口动画与设置跳转冲突
+    // 2. 调用系统 Taptic Engine 原生 Pop 震动 (1520)，在 SpringBoard 中零延迟必震
+    AudioServicesPlaySystemSound(1520);
+
+    // 3. 先在主线程启动收起控制中心，避免控制中心窗口动画与设置跳转冲突
     [self dismissControlCenterNow];
 
-    // 3. 延迟 80ms 在后台高优线程拉起「设置 → 个人热点」，彻底避开主线程 XPC 死锁
+    // 4. 延迟 80ms 在后台高优线程拉起「设置 → 个人热点」，彻底避开主线程 XPC 死锁
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf openHotspotSettingsAsync];
