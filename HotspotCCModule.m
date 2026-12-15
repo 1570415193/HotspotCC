@@ -1,4 +1,4 @@
-// HotspotCCModule.m (v1.0.5)
+// HotspotCCModule.m (v1.0.6)
 // iOS 15/16 Roothide 控制中心独立「个人热点」完全开关模块 (依赖 CCSupport)
 //
 // 核心能力：
@@ -10,12 +10,13 @@
 //      - 有设备连接时清零计时，断开后无连接持续满 5 分钟（含锁屏休眠时间）自动彻底关闭总开关；
 //      - 热点关闭后自动销毁定时器，平时零后台耗电。
 //   3. 长按进「设置 → 个人热点」：
-//      - 持久强引用预热 UIImpactFeedbackGenerator (Heavy)，零延迟必震；
+//      - 手指刚触碰磁贴瞬间即预热 Taptic Engine，满 0.35s 100% 必震后再收起控制中心跳转设置；
 //      - 从 UIControl 源头取消追踪，绝不改动当前开关状态，仅查看设置。
 //   4. 专为 A16 (arm64e PAC) 加固：ObjC Hook 零裸函数指针强转，100% 免疫 PAC 崩溃。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -140,6 +141,7 @@ static NSDictionary *hcc_copyMISDynamicInfo(void) {
 @property (nonatomic, strong) UIImpactFeedbackGenerator *impactGenerator;
 @property (nonatomic, assign) CFTimeInterval lastLongPressTime;
 @property (nonatomic, assign) BOOL isHandlingLongPress;
+- (void)prepareHapticsForTouchDown;
 - (void)handleLongPressOpenSettings;
 - (void)handleLongPressEnded;
 - (void)handleControlCenterWillAppear;
@@ -227,6 +229,23 @@ static HotspotCCModule *associatedModuleForVC(id vc) {
     return box.module;
 }
 
+#pragma mark - 透明触摸预热器（手指刚碰到磁贴第 0ms 唤醒 Taptic Engine，不拦截任何手势）
+
+@interface HotspotCCHapticPrewarmRecognizer : UIGestureRecognizer
+@property (nonatomic, weak) HotspotCCModule *module;
+@end
+
+@implementation HotspotCCHapticPrewarmRecognizer
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    [self.module prepareHapticsForTouchDown];
+    // 立刻标记 Failed，对点击、长按、滑动完全透明零干扰
+    self.state = UIGestureRecognizerStateFailed;
+}
+
+@end
+
 #pragma mark - 长按手势代理
 
 @interface HotspotCCGestureHelper : NSObject <UIGestureRecognizerDelegate>
@@ -260,6 +279,16 @@ static void installLongPressIfNeeded(UIViewController *vc, HotspotCCModule *modu
     HotspotCCGestureHelper *helper = [[HotspotCCGestureHelper alloc] init];
     helper.module = module;
 
+    // 1. 透明触摸预热器：手指刚按下即唤醒 Taptic Engine，确保 0.35s 后 100% 必震
+    HotspotCCHapticPrewarmRecognizer *prewarm = [[HotspotCCHapticPrewarmRecognizer alloc] initWithTarget:nil action:nil];
+    prewarm.module = module;
+    prewarm.cancelsTouchesInView = NO;
+    prewarm.delaysTouchesBegan = NO;
+    prewarm.delaysTouchesEnded = NO;
+    prewarm.delegate = helper;
+    [vc.view addGestureRecognizer:prewarm];
+
+    // 2. 长按识别器
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:helper action:@selector(onLongPress:)];
     lp.minimumPressDuration = 0.35;
     lp.cancelsTouchesInView = YES;
@@ -909,6 +938,10 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
     return self.impactGenerator;
 }
 
+- (void)prepareHapticsForTouchDown {
+    [[self ensureImpactGenerator] prepare];
+}
+
 - (UIImage *)hotspotSymbolGlyph {
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:27.0
                                                                                          weight:UIImageSymbolWeightMedium];
@@ -1059,18 +1092,19 @@ static void ensureToggleViewControllerHooks(Class vcClass) {
         [self cancelControlTrackingInView:vc.view];
     }
 
-    // 2. 持久强引用预热的原生 Heavy Taptic 震动（满强度，零延迟，不受静音影响）
+    // 2. 此时 Taptic Engine 已在手指按下时提前预热 350ms，立即触发满强度 Heavy 震动
     UIImpactFeedbackGenerator *gen = [self ensureImpactGenerator];
     [gen impactOccurredWithIntensity:1.0];
-    [gen prepare];
 
-    // 3. 先在主线程启动收起控制中心
-    [self dismissControlCenterNow];
-
-    // 4. 80ms 后在后台高优线程拉起「设置 → 个人热点」纯查看当前状态
+    // 3. 留出 60ms 让线性马达完整震出（防止被控制中心收起窗口动画打断吞震），随后收起并跳设置
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf openHotspotSettingsAsync];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        HotspotCCModule *s = weakSelf;
+        if (!s) return;
+        [s dismissControlCenterNow];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [s openHotspotSettingsAsync];
+        });
     });
 }
 
