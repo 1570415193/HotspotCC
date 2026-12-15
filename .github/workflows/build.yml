@@ -1,0 +1,72 @@
+name: Build HotspotCC (Roothide DEB)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile HotspotCC Bundle (arm64 + arm64e for iOS 15.0+ SpringBoard)
+        run: |
+          mkdir -p build
+
+          # 分别编译 arm64 与 arm64e (A16 / iPhone 14 Pro Max SpringBoard 运行在 arm64e PAC 模式下)
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -mios-version-min=15.0 \
+            -bundle \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -F stubs \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -framework ControlCenterUIKit \
+            -o build/HotspotCC_arm64 \
+            HotspotCCModule.m
+
+          xcrun -sdk iphoneos clang \
+            -arch arm64e \
+            -mios-version-min=15.0 \
+            -bundle \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -F stubs \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -framework ControlCenterUIKit \
+            -o build/HotspotCC_arm64e \
+            HotspotCCModule.m
+
+          lipo -create build/HotspotCC_arm64 build/HotspotCC_arm64e -output build/HotspotCC
+          rm -f build/HotspotCC_arm64 build/HotspotCC_arm64e
+          strip -x build/HotspotCC
+          codesign -f -s - build/HotspotCC
+
+          echo "=== Verify Universal Binary & arm64e ABI ==="
+          file build/HotspotCC
+          lipo -info build/HotspotCC
+          otool -hv build/HotspotCC
+          otool -L build/HotspotCC
+
+      - name: Package Roothide DEB
+        run: |
+          python3 build_deb.py
+          ls -lh build/
+
+      - name: Upload Roothide DEB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HotspotCC-roothide-deb
+          path: |
+            build/*.deb
