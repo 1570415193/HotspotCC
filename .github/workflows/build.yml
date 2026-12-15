@@ -29,6 +29,7 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \
+            -framework AudioToolbox \
             -framework ControlCenterUIKit \
             -o build/HotspotCC_arm64 \
             HotspotCCModule.m
@@ -44,6 +45,7 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \
+            -framework AudioToolbox \
             -framework ControlCenterUIKit \
             -o build/HotspotCC_arm64e \
             HotspotCCModule.m
